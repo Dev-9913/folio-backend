@@ -57,6 +57,9 @@ app.get('/health', async (_req, res) => {
   }
 })
 
+// Root — Render's port probe and anyone opening the URL get a 200, not a 404
+app.get('/', (_req, res) => res.json({ name: 'Folio API', status: 'ok', health: '/health' }))
+
 app.use((_req, res) => res.status(404).json({ error: 'Not found' }))
 app.use((err, _req, res, _next) => {
   console.error(err.stack)
