@@ -16,15 +16,25 @@ router.post('/sync', async (req, res) => {
 
     const { name, email } = req.body
 
-    const user = await prisma.user.upsert({
-      where:  { clerkId: userId },
-      update: { name: name || undefined, email: email || undefined },
-      create: {
-        clerkId: userId,
-        name:    name  || 'Reader',
-        email:   email || null,
-      },
-    })
+    let user
+    try {
+      user = await prisma.user.upsert({
+        where:  { clerkId: userId },
+        update: { name: name || undefined, email: email || undefined },
+        create: {
+          clerkId: userId,
+          name:    name  || 'Reader',
+          email:   email || null,
+        },
+      })
+    } catch (err) {
+      // Raced with authenticate() creating the placeholder row — just update it
+      if (err.code !== 'P2002') throw err
+      user = await prisma.user.update({
+        where: { clerkId: userId },
+        data:  { name: name || undefined, email: email || undefined },
+      })
+    }
 
     res.json(user)
   } catch (err) {

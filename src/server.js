@@ -22,7 +22,13 @@ const app  = express()
 const PORT = process.env.PORT || 3001
 
 app.use(helmet())
-app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }))
+// The Android app sends no Origin header, so CORS only affects browsers.
+// Auth is a Bearer token (no cookies), so credentials aren't needed.
+// CORS_ORIGIN may be a comma-separated list; defaults to '*'.
+const allowedOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map(o => o.trim()).filter(Boolean)
+  : '*'
+app.use(cors({ origin: allowedOrigins }))
 app.use(morgan('dev'))
 app.use(express.json({ limit: '10mb' }))
 app.use(rateLimit({ windowMs: 15 * 60_000, max: 300 }))

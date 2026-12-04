@@ -12,9 +12,11 @@ export async function authenticate(req, res, next) {
     const { userId } = getAuth(req)
     if (!userId) return res.status(401).json({ error: 'Unauthorized' })
 
-    // Resolve Clerk userId to our internal DB user
+    // Resolve Clerk userId to our internal DB user. A brand-new account may
+    // hit an API before /users/sync has finished — create a placeholder row
+    // instead of failing with 401; /users/sync fills in name and email.
     const user = await prisma.user.findUnique({ where: { clerkId: userId } })
-    if (!user) return res.status(401).json({ error: 'User not found — please sync' })
+      ?? await createPlaceholderUser(userId)
 
     // Attach to req.user — same shape existing routes expect (id, email)
     req.user = { id: user.id, email: user.email, clerkId: userId }
@@ -22,5 +24,16 @@ export async function authenticate(req, res, next) {
   } catch (err) {
     console.error('Auth error:', err.message)
     res.status(401).json({ error: 'Unauthorized' })
+  }
+}
+
+
+async function createPlaceholderUser(clerkId) {
+  try {
+    return await prisma.user.create({ data: { clerkId, name: 'Reader' } })
+  } catch (err) {
+    // P2002 = unique violation: a parallel request (or /sync) created it first
+    if (err.code === 'P2002') return prisma.user.findUnique({ where: { clerkId } })
+    throw err
   }
 }

@@ -72,18 +72,18 @@ function shapeBook(b) {
 // no computed scoring. Both rails come from one query each, sub-5ms.
 router.get('/featured', async (_req, res) => {
   try {
-    const [topPicks, newReleases] = await Promise.all([
-      prisma.catalogBook.findMany({
-        where:   { popularityRank: { not: null } },
-        orderBy: { popularityRank: 'asc' },
-        take:    12,
-      }),
-      prisma.catalogBook.findMany({
-        where:   { releaseRank: { not: null } },
-        orderBy: { releaseRank: 'asc' },
-        take:    12,
-      }),
-    ])
+    // Sequential on purpose: the Supabase pooler allows only 15 connections,
+    // and parallel queries per request exhaust it under load.
+    const topPicks = await prisma.catalogBook.findMany({
+      where:   { popularityRank: { not: null } },
+      orderBy: { popularityRank: 'asc' },
+      take:    12,
+    })
+    const newReleases = await prisma.catalogBook.findMany({
+      where:   { releaseRank: { not: null } },
+      orderBy: { releaseRank: 'asc' },
+      take:    12,
+    })
 
     res.json({
       topPicks:    topPicks.map(shapeBook),
@@ -136,15 +136,14 @@ router.get('/books', async (req, res) => {
       sort === 'newest'  ? { releaseRank:    'asc' } :
       { title: 'asc' }
 
-    const [total, results] = await Promise.all([
-      prisma.catalogBook.count({ where }),
-      prisma.catalogBook.findMany({
-        where,
-        orderBy,
-        skip:    (p - 1) * perPage,
-        take:    perPage,
-      }),
-    ])
+    // Sequential (see /featured) — one pooled connection per request
+    const total   = await prisma.catalogBook.count({ where })
+    const results = await prisma.catalogBook.findMany({
+      where,
+      orderBy,
+      skip:    (p - 1) * perPage,
+      take:    perPage,
+    })
 
     res.json({
       total,
@@ -214,8 +213,15 @@ router.get('/catalog/status', async (_req, res) => {
   }
 })
 
-// ── POST /api/store/catalog/refresh — manual force re-scrape (authenticated) ──
-router.post('/catalog/refresh', authenticate, async (_req, res) => {
+// ── POST /api/store/catalog/refresh — manual force re-scrape (admin only) ────
+// Needs header x-admin-secret matching CATALOG_REFRESH_SECRET. With the env var
+// unset the route is disabled — otherwise any signed-in user could trigger a
+// full scrape of Standard Ebooks.
+router.post('/catalog/refresh', async (req, res) => {
+  const secret = process.env.CATALOG_REFRESH_SECRET
+  if (!secret || req.get('x-admin-secret') !== secret) {
+    return res.status(403).json({ error: 'Forbidden' })
+  }
   try {
     const result = await forceRefresh()
     if (result.error) return res.status(502).json({ error: result.error })

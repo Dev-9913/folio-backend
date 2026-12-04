@@ -261,7 +261,21 @@ async function scrapeAndApplySubjects() {
 
 // ── Main entry: seed or refresh the catalog ──────────────────────────────────
 // `force = true` skips the staleness check (used by the manual refresh route).
-export async function seedCatalog({ force = false } = {}) {
+// Two overlapping runs would each delete the rows tagged with the other's
+// batch id and wipe the catalog, so only one runs at a time per process.
+// (Render runs a single instance; multiple instances would need a DB lock.)
+let _running = null
+
+export function seedCatalog(opts = {}) {
+  if (_running) {
+    console.log('[Catalog] Refresh already running — joining it')
+    return _running
+  }
+  _running = runSeed(opts).finally(() => { _running = null })
+  return _running
+}
+
+async function runSeed({ force = false } = {}) {
   try {
     const meta = await prisma.catalogMeta.findUnique({ where: { id: 1 } })
 

@@ -13,12 +13,14 @@ async function generateText(prompt, { maxTokens = 1024, temperature = 0.7 } = {}
   const client = getAI()
   if (!client) return null
   const response = await client.models.generateContent({
-    model:    'gemini-3.6-flash',
-    contents: prompt,
+    model:    'gemini-3.5-flash-lite',
+    contents: prompt, 
+    // Gemini 3.x configures thinking with thinkingLevel (thinkingBudget is the
+    // old 2.x knob). 3.5 Flash-Lite already defaults to "minimal", so nothing
+    // is set. temperature is currently ignored by 3.x models but still accepted.
     config:   {
       maxOutputTokens: maxTokens,
       temperature,
-      thinkingConfig: { thinkingBudget: 0 },
     },
   })
   return response.text
@@ -32,17 +34,19 @@ export async function handleQuery({ text, bookId, cfi, action, progress }) {
 
   const systemCtx = `You are a literary AI assistant. The reader is ${Math.round(progress || 0)}% through the book. Be clear and complete — always finish your sentences and thoughts. Never reveal future plot events. Plain text only, no markdown.`
 
-  let response
+  let response = null
   try {
-    const result = await generateText(
+    response = await generateText(
       `${systemCtx}\n\n${buildPrompt(action, text)}`,
       { maxTokens: 1500, temperature: 0.7 }
     )
-    response = result || mockResponse(action)
   } catch (err) {
     console.error('Gemini query error:', err.message)
-    response = mockResponse(action)
   }
+
+  // Only cache real answers — a cached fallback would keep serving the canned
+  // text for 2 hours after Gemini recovers.
+  if (!response) return { response: mockResponse(action), fallback: true }
 
   const result = { response }
   await cacheSet(cacheKey, result, 7200)
@@ -136,55 +140,35 @@ export async function handleImagine({ text, bookId, bookTitle, progress }) {
     return base64
   }
 
-  // 2. Define the Concurrent Image Generation Strategy
+  // 2. Image generation — providers tried in order, first success wins.
+  // Both have free quotas that renew daily:
+  //   • Cloudflare Workers AI — 10k neurons/day (~170 FLUX.1-schnell images)
+  //   • HF ZeroGPU Space     — 5 GPU-min/day on a free account
+  // (The HF *Inference API* is not used: FLUX.1-schnell was removed from
+  // hf-inference and SD3-medium there needs paid credits.)
   async function getWinningImage() {
-    const tasks = []
-
-    // Fire both HuggingFace models AT THE SAME TIME (Give them 20s each to breathe)
+    const providers = []
+    if (process.env.CF_IMAGE_URL && process.env.CF_IMAGE_KEY) {
+      providers.push({
+        name: 'Cloudflare FLUX.1-schnell',
+        run:  () => fetchModel(process.env.CF_IMAGE_URL, process.env.CF_IMAGE_KEY, { prompt: imagePrompt }, 30000, 'Cloudflare FLUX.1-schnell'),
+      })
+    }
     if (process.env.HF_TOKEN) {
-      tasks.push(
-        fetchModel(
-          'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell',
-          process.env.HF_TOKEN,
-          { inputs: imagePrompt },
-          20000,
-          'HF FLUX.1-schnell'
-        )
-      )
-      tasks.push(
-        fetchModel(
-          'https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-3-medium-diffusers',
-          process.env.HF_TOKEN,
-          { inputs: imagePrompt },
-          20000,
-          'HF SD3-medium'
-        )
-      )
+      providers.push({
+        name: 'HF ZeroGPU FLUX.1-schnell',
+        run:  () => zeroGpuImage(imagePrompt, process.env.HF_TOKEN),
+      })
     }
 
-    try {
-      // Promise.any resolves the instant the FIRST model finishes successfully!
-      // If FLUX hangs, SD3 wins the race and returns in ~10 seconds.
-      return await Promise.any(tasks)
-    } catch (err) {
-      console.warn('[Imagine] Both HF models failed or timed out. Falling back to Cloudflare...')
-      
-      // Layer 3 Fallback: Only run Cloudflare if both HF models failed the race
-      if (process.env.CF_IMAGE_URL && process.env.CF_IMAGE_KEY) {
-        try {
-          return await fetchModel(
-            process.env.CF_IMAGE_URL,
-            process.env.CF_IMAGE_KEY,
-            { prompt: imagePrompt },
-            20000,
-            'Cloudflare SDXL'
-          )
-        } catch (cfErr) {
-          console.warn('[Imagine] Cloudflare error:', cfErr.message)
-        }
+    for (const p of providers) {
+      try {
+        return await p.run()
+      } catch (err) {
+        console.warn(`[Imagine] ${p.name} error:`, err.message)
       }
-      return null
     }
+    return null
   }
 
   // 3. Define the Scene Description Task
@@ -245,6 +229,43 @@ export async function generateRecap(book, summaries, type, progress) {
     console.error('Gemini recap error:', err.message)
   }
   return mockRecap(type, book?.title)
+}
+
+// ── HF ZeroGPU Space (Gradio API) ─────────────────────────────────────────────
+// Calls the official FLUX.1-schnell Space. Two steps: POST the job → get an
+// event id → GET the event stream until "complete", which carries a file URL.
+// The Bearer token makes the run count against the account's daily ZeroGPU
+// quota (5 min free) instead of the shared anonymous one.
+const ZEROGPU_HOST = 'https://black-forest-labs-flux-1-schnell.hf.space'
+
+async function zeroGpuImage(prompt, token, timeoutMs = 60000) {
+  console.log('[Imagine] Trying HF ZeroGPU FLUX.1-schnell...')
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+  const signal  = AbortSignal.timeout(timeoutMs)
+
+  // [prompt, seed, randomize_seed, width, height, num_inference_steps]
+  const start = await fetch(`${ZEROGPU_HOST}/gradio_api/call/infer`, {
+    method: 'POST', headers, signal,
+    body: JSON.stringify({ data: [prompt.slice(0, 2000), 0, true, 1024, 1024, 4] }),
+  })
+  if (!start.ok) throw new Error(`ZeroGPU start failed (${start.status}): ${(await start.text()).slice(0, 200)}`)
+  const { event_id } = await start.json()
+
+  const stream = await (await fetch(`${ZEROGPU_HOST}/gradio_api/call/infer/${event_id}`, { headers, signal })).text()
+  if (!/event:\s*complete/.test(stream)) {
+    // Quota exhaustion / queue errors arrive as "event: error"
+    throw new Error(`ZeroGPU failed: ${stream.trim().split('\n').slice(-1)[0].slice(0, 200)}`)
+  }
+  const fileUrl = stream.match(/"url":\s*"([^"]+)"/)?.[1]
+  if (!fileUrl) throw new Error('ZeroGPU returned no image URL')
+
+  const img = await fetch(fileUrl, { signal })
+  if (!img.ok) throw new Error(`ZeroGPU image fetch failed (${img.status})`)
+  const buf = Buffer.from(await img.arrayBuffer())
+  if (buf.length < 1000) throw new Error(`ZeroGPU image too small: ${buf.length} bytes`)
+  const type = (img.headers.get('content-type') || 'image/webp').split(';')[0]
+  console.log('[Imagine] HF ZeroGPU FLUX.1-schnell success!')
+  return `data:${type};base64,${buf.toString('base64')}`
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
